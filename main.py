@@ -1,481 +1,470 @@
 #!/usr/bin/env python3
-"""The World Today - Saturday 28 November 2026.
-
-Draws a one-page newspaper image summing up the world news of
-Saturday 28 November 2026 (UTC): 40 sourced stories in 8 sections,
-a UTC timeline band, a day-in-brief panel and a code-drawn world map
-(embedded 108x45 land bitmap) with story markers.
-
-Standard library only: zlib + struct write the PNG by hand, and a
-small TrueType parser rasterises DejaVu glyphs. Deterministic: two
-runs produce byte-identical output.
 """
+The World Today -- a one-image world news front page for Saturday
+28 November 2026, drawn entirely in code.
+
+Standard library only.  A small TrueType engine (built below) rasterises
+DejaVu Sans / DejaVu Sans Bold, and the finished 1024x1024 page is written
+out as a PNG encoded by hand with struct + zlib.  The program is fully
+deterministic: two runs produce byte-identical output.
+"""
+
+import math
 import os
 import struct
 import zlib
 
-W, H = 1024, 1024
-
-# ---------------------------------------------------------------- colours
-PAPER = (253, 253, 248)
-INK = (18, 18, 18)
-NAVY = (13, 33, 62)
-NAVY_LT = (27, 58, 102)
-GOLD = (197, 148, 44)
-SKY = (222, 235, 245)
-SEA = (186, 214, 235)
-SEA_DOT = (158, 192, 220)
-LAND = (196, 205, 178)
-LAND_EDGE = (120, 130, 105)
-RED = (178, 34, 34)
-GREY = (90, 90, 90)
-RULE = (180, 180, 170)
-SECTION_BG = (255, 255, 255)
-HEAD_BG = (13, 33, 62)
-WHITE = (255, 255, 255)
-LIGHT = (200, 215, 235)
-FAINT = (190, 205, 225)
-DIMGREY = (70, 70, 70)
-
-# ---------------------------------------------------------------- fonts
-FONT_DIR = "/usr/share/fonts/truetype/dejavu"
-F_BOLD = os.path.join(FONT_DIR, "DejaVuSans-Bold.ttf")
-F_REG = os.path.join(FONT_DIR, "DejaVuSans.ttf")
+# ---------------------------------------------------------------------------
+# Minimal TrueType reader
+# ---------------------------------------------------------------------------
 
 
-# ---------------------------------------------------------------- PNG writer
-def _chunk(kind, data):
-    out = struct.pack(">I", len(data)) + kind + data
-    out += struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
-    return out
+def _u16(buf, off):
+    return struct.unpack_from(">H", buf, off)[0]
 
 
-def write_png(path, rgb):
-    """rgb: bytes of W*H*3 pixels, top row first."""
-    raw = b"".join(b"\x00" + rgb[y * W * 3:(y + 1) * W * 3] for y in range(H))
-    png = b"\x89PNG\r\n\x1a\n"
-    png += _chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0))
-    png += _chunk(b"IDAT", zlib.compress(raw, 9))
-    png += _chunk(b"IEND", b"")
-    with open(path, "wb") as f:
-        f.write(png)
+def _i16(buf, off):
+    return struct.unpack_from(">h", buf, off)[0]
 
 
-# ---------------------------------------------------------------- canvas
-class Canvas:
-    def __init__(self):
-        self.px = bytearray(PAPER * W * H)
-
-    def set(self, x, y, c):
-        if 0 <= x < W and 0 <= y < H:
-            i = (y * W + x) * 3
-            self.px[i:i + 3] = bytes(c)
-
-    def rect(self, x0, y0, x1, y1, c):
-        for y in range(max(0, y0), min(H, y1)):
-            base = y * W * 3
-            row = bytes(c) * (min(W, x1) - max(0, x0))
-            i = base + max(0, x0) * 3
-            self.px[i:i + len(row)] = row
-
-    def hline(self, x0, x1, y, c):
-        for x in range(max(0, x0), min(W, x1)):
-            self.set(x, y, c)
-
-    def vline(self, x, y0, y1, c):
-        for y in range(max(0, y0), min(H, y1)):
-            self.set(x, y, c)
-
-    def disc(self, cx, cy, r, c):
-        for y in range(cy - r, cy + r + 1):
-            for x in range(cx - r, cx + r + 1):
-                if (x - cx) ** 2 + (y - cy) ** 2 <= r * r:
-                    self.set(x, y, c)
-
-    def ring(self, cx, cy, r, c):
-        import math
-        for a in range(360):
-            x = round(cx + r * math.cos(math.radians(a)))
-            y = round(cy + r * math.sin(math.radians(a)))
-            self.set(x, y, c)
-
-    def polyline(self, pts, c):
-        for i in range(len(pts) - 1):
-            x0, y0 = pts[i]
-            x1, y1 = pts[i + 1]
-            steps = max(abs(x1 - x0), abs(y1 - y0), 1)
-            for s in range(steps + 1):
-                x = round(x0 + (x1 - x0) * s / steps)
-                y = round(y0 + (y1 - y0) * s / steps)
-                self.set(x, y, c)
+def _u32(buf, off):
+    return struct.unpack_from(">I", buf, off)[0]
 
 
-# ---------------------------------------------------------------- text (own TTF rasteriser)
-class Font:
-    """Minimal TrueType renderer: parse 'glyf' outlines, rasterise with
-    a scanline fill. Simple glyphs only; composites fall back to empty.
-    Deterministic on the same font files."""
+class Typeface:
+    """Loads one .ttf file and serves glyph outlines and advance widths."""
 
-    def __init__(self, path, size):
-        self.size = size
-        data = open(path, "rb").read()
-        self.data = data
-        n_tables = struct.unpack(">H", data[4:6])[0]
-        self.tables = {}
-        for i in range(n_tables):
-            off = 12 + i * 16
-            tag = data[off:off + 4].decode("latin1")
-            toff, tlen = struct.unpack(">II", data[off + 8:off + 16])
-            self.tables[tag] = (toff, tlen)
-        hoff, _ = self.tables["head"]
-        self.units_per_em = struct.unpack(">H", data[hoff + 18:hoff + 20])[0]
-        self.scale = size / self.units_per_em
-        self.index_to_loc_format = struct.unpack(
-            ">h", data[hoff + 50:hoff + 52])[0]
-        # cmap format 4 (first one found)
-        coff, _ = self.tables["cmap"]
-        n_sub = struct.unpack(">H", data[coff + 2:coff + 4])[0]
-        self.cmap = None
-        for i in range(n_sub):
-            suboff = struct.unpack(
-                ">I", data[coff + 8 + i * 8:coff + 12 + i * 8])[0]
-            fmt = struct.unpack(">H", data[coff + suboff:coff + suboff + 2])[0]
-            if fmt == 4:
-                self.cmap = coff + suboff
-                break
-        self.loca_off, _ = self.tables["loca"]
-        self.glyf_off, _ = self.tables["glyf"]
-        self.hmtx_off, _ = self.tables["hmtx"]
-        hhea_off, _ = self.tables["hhea"]
-        self.ascent = struct.unpack(
-            ">h", data[hhea_off + 4:hhea_off + 6])[0] * self.scale
-        self._cache = {}
+    def __init__(self, path):
+        with open(path, "rb") as fh:
+            self.data = fh.read()
+        data = self.data
+        tables = {}
+        count = _u16(data, 4)
+        for i in range(count):
+            rec = 12 + i * 16
+            tag = data[rec:rec + 4].decode("latin-1")
+            tables[tag] = (_u32(data, rec + 8), _u32(data, rec + 12))
+        self.tables = tables
 
-    def _glyph_index(self, ch):
-        code = ord(ch)
-        if self.cmap is None:
-            return 0
-        c = self.cmap
-        seg_count = struct.unpack(">H", self.data[c + 6:c + 8])[0] // 2
-        end_off = c + 14
-        start_off = end_off + 2 * seg_count + 2
-        delta_off = start_off + 2 * seg_count
-        range_off = delta_off + 2 * seg_count
-        for i in range(seg_count):
-            end = struct.unpack(">H", self.data[end_off + 2 * i:end_off + 2 * i + 2])[0]
-            if code <= end:
-                start = struct.unpack(
-                    ">H", self.data[start_off + 2 * i:start_off + 2 * i + 2])[0]
-                if code < start:
-                    return 0
-                delta = struct.unpack(
-                    ">h", self.data[delta_off + 2 * i:delta_off + 2 * i + 2])[0]
-                ro = struct.unpack(
-                    ">H", self.data[range_off + 2 * i:range_off + 2 * i + 2])[0]
-                if ro == 0:
-                    return (code + delta) % 65536
-                addr = range_off + 2 * i + ro + 2 * (code - start)
-                return (struct.unpack(
-                    ">H", self.data[addr:addr + 2])[0] + delta) % 65536
+        head = tables["head"][0]
+        self.units_per_em = _u16(data, head + 18)
+        self.loc_format = _i16(data, head + 50)
+
+        maxp = tables["maxp"][0]
+        self.num_glyphs = _u16(data, maxp + 4)
+
+        hhea = tables["hhea"][0]
+        self.num_h_metrics = _u16(data, hhea + 34)
+        self.hmtx_off = tables["hmtx"][0]
+        self.loca_off = tables["loca"][0]
+        self.glyf_off = tables["glyf"][0]
+
+        self._cmap = self._read_cmap()
+        self._outline_cache = {}
+
+    # -- character map (format 4) -------------------------------------------
+    def _read_cmap(self):
+        data = self.data
+        cmap_off = self.tables["cmap"][0]
+        n = _u16(data, cmap_off + 2)
+        chosen = None
+        for i in range(n):
+            rec = cmap_off + 4 + i * 8
+            platform = _u16(data, rec)
+            sub_off = _u32(data, rec + 4)
+            if _u16(data, cmap_off + sub_off) == 4 and platform in (0, 3):
+                chosen = cmap_off + sub_off
+                if platform == 3:
+                    break
+        base = chosen
+        seg_x2 = _u16(data, base + 6)
+        segs = seg_x2 // 2
+        end_base = base + 14
+        start_base = end_base + seg_x2 + 2
+        delta_base = start_base + seg_x2
+        range_base = delta_base + seg_x2
+        segments = []
+        for s in range(segs):
+            segments.append((
+                _u16(data, start_base + 2 * s),
+                _u16(data, end_base + 2 * s),
+                _i16(data, delta_base + 2 * s),
+                _u16(data, range_base + 2 * s),
+                range_base + 2 * s,
+            ))
+        return segments
+
+    def glyph_index(self, codepoint):
+        data = self.data
+        for start, end, delta, range_off, range_addr in self._cmap:
+            if start <= codepoint <= end:
+                if range_off == 0:
+                    return (codepoint + delta) & 0xFFFF
+                addr = range_addr + range_off + 2 * (codepoint - start)
+                gid = _u16(data, addr)
+                if gid:
+                    gid = (gid + delta) & 0xFFFF
+                return gid
         return 0
 
-    def _glyph_offset(self, gid):
-        if self.index_to_loc_format == 0:
-            base = self.loca_off + gid * 2
-            a = struct.unpack(">H", self.data[base:base + 2])[0] * 2
-            b = struct.unpack(">H", self.data[base + 2:base + 4])[0] * 2
+    # -- metrics --------------------------------------------------------------
+    def advance(self, gid):
+        data = self.data
+        if gid < self.num_h_metrics:
+            return _u16(data, self.hmtx_off + gid * 4)
+        last = self.hmtx_off + (self.num_h_metrics - 1) * 4
+        return _u16(data, last)
+
+    # -- outlines ---------------------------------------------------------------
+    def _glyph_span(self, gid):
+        data = self.data
+        if self.loc_format == 0:
+            a = _u16(data, self.loca_off + gid * 2) * 2
+            b = _u16(data, self.loca_off + (gid + 1) * 2) * 2
         else:
-            base = self.loca_off + gid * 4
-            a, b = struct.unpack(">II", self.data[base:base + 8])
+            a = _u32(data, self.loca_off + gid * 4)
+            b = _u32(data, self.loca_off + (gid + 1) * 4)
+        if a == b:
+            return None
         return self.glyf_off + a, self.glyf_off + b
 
-    def _glyph(self, gid):
-        """Return (advance_width_px, [contours of (x, y, on_curve)])."""
-        if gid in self._cache:
-            return self._cache[gid]
-        adv = struct.unpack(
-            ">H", self.data[self.hmtx_off + gid * 4:
-                            self.hmtx_off + gid * 4 + 2])[0] * self.scale
-        start, end = self._glyph_offset(gid)
-        if end <= start:
-            self._cache[gid] = (adv, [])
-            return adv, []
-        n_contours = struct.unpack(">h", self.data[start:start + 2])[0]
-        if n_contours < 0:  # composite glyph: skip
-            self._cache[gid] = (adv, [])
-            return adv, []
-        ends = [struct.unpack(
-            ">H", self.data[start + 10 + 2 * i:start + 12 + 2 * i])[0]
-            for i in range(n_contours)]
-        n_pts = ends[-1] + 1 if ends else 0
-        instr_len = struct.unpack(
-            ">H", self.data[start + 10 + 2 * n_contours:
-                            start + 12 + 2 * n_contours])[0]
-        p = start + 12 + 2 * n_contours + instr_len
+    def outline(self, gid):
+        """Returns a list of contours; each contour is a list of (x, y)
+        points (font units, y up) forming a closed polygon, with quadratic
+        curves already flattened."""
+        if gid in self._outline_cache:
+            return self._outline_cache[gid]
+        result = self._outline_raw(gid, 0)
+        self._outline_cache[gid] = result
+        return result
+
+    def _outline_raw(self, gid, depth):
+        if depth > 4:
+            return []
+        span = self._glyph_span(gid)
+        if span is None:
+            return []
+        data = self.data
+        start, _end = span
+        contours_n = _i16(data, start)
+        if contours_n < 0:
+            return self._composite(start, depth)
+        pos = start + 10
+        ends = [_u16(data, pos + 2 * i) for i in range(contours_n)]
+        pos += 2 * contours_n
+        instr_len = _u16(data, pos)
+        pos += 2 + instr_len
+        total_pts = ends[-1] + 1 if ends else 0
         flags = []
-        while len(flags) < n_pts:
-            f = self.data[p]
-            p += 1
-            flags.append(f)
-            if f & 0x08:
-                rep = self.data[p]
-                p += 1
-                flags.extend([f] * rep)
+        while len(flags) < total_pts:
+            flag = data[pos]
+            pos += 1
+            flags.append(flag)
+            if flag & 0x08:
+                repeat = data[pos]
+                pos += 1
+                flags.extend([flag] * repeat)
         xs = []
         x = 0
-        for f in flags:
-            if f & 0x02:
-                d = self.data[p]
-                p += 1
-                x += d if (f & 0x10) else -d
-            elif not (f & 0x10):
-                x += struct.unpack(">h", self.data[p:p + 2])[0]
-                p += 2
+        for flag in flags:
+            if flag & 0x02:
+                step = data[pos]
+                pos += 1
+                x += step if flag & 0x10 else -step
+            elif not (flag & 0x10):
+                x += _i16(data, pos)
+                pos += 2
             xs.append(x)
         ys = []
         y = 0
-        for f in flags:
-            if f & 0x04:
-                d = self.data[p]
-                p += 1
-                y += d if (f & 0x20) else -d
-            elif not (f & 0x20):
-                y += struct.unpack(">h", self.data[p:p + 2])[0]
-                p += 2
+        for flag in flags:
+            if flag & 0x04:
+                step = data[pos]
+                pos += 1
+                y += step if flag & 0x20 else -step
+            elif not (flag & 0x20):
+                y += _i16(data, pos)
+                pos += 2
             ys.append(y)
         contours = []
-        s = 0
-        for e in ends:
-            pts = []
-            for i in range(s, e + 1):
-                on = bool(flags[i] & 0x01)
-                pts.append((xs[i] * self.scale, -ys[i] * self.scale, on))
-            contours.append(pts)
-            s = e + 1
-        result = (adv, contours)
-        self._cache[gid] = result
-        return result
+        first = 0
+        for last in ends:
+            pts = [(xs[i], ys[i], bool(flags[i] & 0x01))
+                   for i in range(first, last + 1)]
+            contours.append(self._flatten(pts))
+            first = last + 1
+        return contours
 
-    def text_width(self, text):
-        w = 0.0
-        for ch in text:
-            adv, _ = self._glyph(self._glyph_index(ch))
-            w += adv
-        return w
+    def _composite(self, start, depth):
+        data = self.data
+        pos = start + 10
+        out = []
+        while True:
+            flags = _u16(data, pos)
+            comp_gid = _u16(data, pos + 2)
+            pos += 4
+            if flags & 0x0001:
+                arg1 = _i16(data, pos)
+                arg2 = _i16(data, pos + 2)
+                pos += 4
+            else:
+                arg1 = struct.unpack_from(">b", data, pos)[0]
+                arg2 = struct.unpack_from(">b", data, pos + 1)[0]
+                pos += 2
+            dx = dy = 0
+            if flags & 0x0002:
+                dx, dy = arg1, arg2
+            scale = 1.0
+            if flags & 0x0008:
+                scale = _i16(data, pos) / 16384.0
+                pos += 2
+            elif flags & 0x0040:
+                pos += 4
+            elif flags & 0x0080:
+                pos += 8
+            for contour in self._outline_raw(comp_gid, depth + 1):
+                out.append([(px * scale + dx, py * scale + dy)
+                            for (px, py) in contour])
+            if not (flags & 0x0020):
+                break
+        return out
 
-    def draw(self, cv, x, y, text, color):
-        """Draw text with top-left at (x, y); y is the top of the em box."""
-        y = y + self.ascent
-        cx = float(x)
-        for ch in text:
-            gid = self._glyph_index(ch)
-            adv, contours = self._glyph(gid)
-            for contour in contours:
-                n = len(contour)
-                if n == 0:
+    @staticmethod
+    def _flatten(pts):
+        """Turns one contour of on/off-curve points into a polygon."""
+        if not pts:
+            return []
+        # Rotate so we begin on an on-curve point.
+        if not pts[0][2]:
+            if pts[-1][2]:
+                pts = [pts[-1]] + pts[:-1]
+            else:
+                mid = ((pts[0][0] + pts[-1][0]) / 2.0,
+                       (pts[0][1] + pts[-1][1]) / 2.0)
+                pts = [(mid[0], mid[1], True)] + pts
+        poly = [(pts[0][0], pts[0][1])]
+        i = 1
+        n = len(pts)
+        while i <= n:
+            cur = pts[i % n]
+            if cur[2]:
+                poly.append((cur[0], cur[1]))
+                i += 1
+            else:
+                nxt = pts[(i + 1) % n]
+                x0, y0 = poly[-1]
+                cx, cy = cur[0], cur[1]
+                x1, y1 = nxt[0], nxt[1]
+                steps = 10
+                for s in range(1, steps + 1):
+                    t = s / steps
+                    mt = 1.0 - t
+                    px = mt * mt * x0 + 2 * mt * t * cx + t * t * x1
+                    py = mt * mt * y0 + 2 * mt * t * cy + t * t * y1
+                    poly.append((px, py))
+                i += 2
+        return poly
+
+# ---------------------------------------------------------------------------
+# Glyph rasteriser (3x supersampling, non-zero winding fill)
+# ---------------------------------------------------------------------------
+
+SS = 3
+
+
+class GlyphImage:
+    __slots__ = ("alpha", "w", "h", "left", "top")
+
+    def __init__(self, alpha, w, h, left, top):
+        self.alpha = alpha
+        self.w = w
+        self.h = h
+        self.left = left
+        self.top = top
+
+
+def rasterise(face, gid, pixel_size):
+    scale = pixel_size / face.units_per_em
+    contours = face.outline(gid)
+    if not contours:
+        return GlyphImage(b"", 0, 0, 0, 0)
+    polys = []
+    min_x = min_y = float("inf")
+    max_x = max_y = float("-inf")
+    for contour in contours:
+        poly = [(px * scale, -py * scale) for (px, py) in contour]
+        polys.append(poly)
+        for (px, py) in poly:
+            min_x = min(min_x, px)
+            max_x = max(max_x, px)
+            min_y = min(min_y, py)
+            max_y = max(max_y, py)
+    left = int(math.floor(min_x))
+    top = int(math.floor(min_y))
+    w = int(math.ceil(max_x)) - left
+    h = int(math.ceil(max_y)) - top
+    if w <= 0 or h <= 0:
+        return GlyphImage(b"", 0, 0, 0, 0)
+    sub = bytearray(w * SS * h * SS)
+    for row in range(h * SS):
+        yc = top + (row + 0.5) / SS
+        crossings = []
+        for poly in polys:
+            count = len(poly)
+            for i in range(count):
+                x1, y1 = poly[i]
+                x2, y2 = poly[(i + 1) % count]
+                if y1 == y2:
                     continue
-                # insert implied on-curve midpoints between off-curve pairs
-                seq = []
-                for i in range(n):
-                    px, py, on = contour[i]
-                    qx, qy, qon = contour[(i + 1) % n]
-                    seq.append((px, py, on))
-                    if not on and not qon:
-                        seq.append(((px + qx) / 2, (py + qy) / 2, True))
-                # flatten quadratics into line segments
-                m = len(seq)
-                first = 0
-                while first < m and not seq[first][2]:
-                    first += 1
-                if first >= m:
+                if (y1 <= yc < y2) or (y2 <= yc < y1):
+                    xint = x1 + (yc - y1) * (x2 - x1) / (y2 - y1)
+                    crossings.append((xint, 1 if y2 > y1 else -1))
+        if not crossings:
+            continue
+        crossings.sort(key=lambda item: item[0])
+        winding = 0
+        for i in range(len(crossings) - 1):
+            winding += crossings[i][1]
+            if winding == 0:
+                continue
+            xa = crossings[i][0]
+            xb = crossings[i + 1][0]
+            s0 = max(0, int(math.floor((xa - left) * SS)))
+            s1 = min(w * SS, int(math.ceil((xb - left) * SS)))
+            base = row * w * SS
+            for sx in range(s0, s1):
+                cx = left + (sx + 0.5) / SS
+                if xa <= cx < xb:
+                    sub[base + sx] = 1
+    alpha = bytearray(w * h)
+    block = SS * SS
+    for y in range(h):
+        for x in range(w):
+            total = 0
+            for dy in range(SS):
+                src = (y * SS + dy) * w * SS + x * SS
+                for dx in range(SS):
+                    total += sub[src + dx]
+            alpha[y * w + x] = (total * 255) // block
+    return GlyphImage(bytes(alpha), w, h, left, top)
+
+# ---------------------------------------------------------------------------
+# Canvas
+# ---------------------------------------------------------------------------
+
+
+class Page:
+    def __init__(self, width, height, colour):
+        self.width = width
+        self.height = height
+        self.px = bytearray(colour) * (width * height)
+
+    def fill_rect(self, x, y, w, h, colour):
+        x = int(round(x))
+        y = int(round(y))
+        w = int(round(w))
+        h = int(round(h))
+        if w <= 0 or h <= 0:
+            return
+        if x < 0:
+            w += x
+            x = 0
+        if y < 0:
+            h += y
+            y = 0
+        if x + w > self.width:
+            w = self.width - x
+        if y + h > self.height:
+            h = self.height - y
+        if w <= 0 or h <= 0:
+            return
+        row_bytes = bytes(colour) * w
+        for yy in range(y, y + h):
+            off = (yy * self.width + x) * 3
+            self.px[off:off + 3 * w] = row_bytes
+
+    def blend(self, x, y, colour, alpha):
+        if alpha <= 0:
+            return
+        if x < 0 or y < 0 or x >= self.width or y >= self.height:
+            return
+        off = (y * self.width + x) * 3
+        if alpha >= 255:
+            self.px[off] = colour[0]
+            self.px[off + 1] = colour[1]
+            self.px[off + 2] = colour[2]
+            return
+        inv = 255 - alpha
+        self.px[off] = (colour[0] * alpha + self.px[off] * inv) // 255
+        self.px[off + 1] = (colour[1] * alpha + self.px[off + 1] * inv) // 255
+        self.px[off + 2] = (colour[2] * alpha + self.px[off + 2] * inv) // 255
+
+    def disc(self, cx, cy, radius, colour):
+        x0 = int(math.floor(cx - radius - 1))
+        x1 = int(math.ceil(cx + radius + 1))
+        y0 = int(math.floor(cy - radius - 1))
+        y1 = int(math.ceil(cy + radius + 1))
+        for yy in range(y0, y1):
+            for xx in range(x0, x1):
+                dist = math.hypot(xx + 0.5 - cx, yy + 0.5 - cy)
+                cover = radius + 0.5 - dist
+                if cover <= 0:
                     continue
-                flat = [(seq[first][0], seq[first][1])]
-                i = first
-                for _ in range(m):
-                    i = (i + 1) % m
-                    px, py, on = seq[i]
-                    if on:
-                        flat.append((px, py))
-                    else:
-                        nx, ny, _ = seq[(i + 1) % m]
-                        for t in range(1, 5):
-                            tt = t / 5.0
-                            bx = ((1 - tt) ** 2 * flat[-1][0]
-                                  + 2 * (1 - tt) * tt * px + tt * tt * nx)
-                            by = ((1 - tt) ** 2 * flat[-1][1]
-                                  + 2 * (1 - tt) * tt * py + tt * tt * ny)
-                            flat.append((bx, by))
-                        flat.append((nx, ny))
-                # scanline fill
-                if len(flat) >= 3:
-                    ys = [p[1] for p in flat]
-                    y0 = int(min(ys) + y)
-                    y1 = int(max(ys) + y)
-                    for yy in range(max(0, y0), min(H, y1 + 1)):
-                        xs = []
-                        n2 = len(flat)
-                        for k in range(n2):
-                            ax, ay = flat[k]
-                            bx, by = flat[(k + 1) % n2]
-                            ay += y
-                            by += y
-                            if (ay <= yy < by) or (by <= yy < ay):
-                                xs.append(cx + ax + (yy - ay) * (bx - ax) / (by - ay))
-                        xs.sort()
-                        for k in range(0, len(xs) - 1, 2):
-                            for xx in range(max(0, int(xs[k])),
-                                           min(W, int(xs[k + 1]) + 1)):
-                                cv.set(xx, yy, color)
-            cx += adv
+                alpha = 255 if cover >= 1 else int(cover * 255)
+                self.blend(xx, yy, colour, alpha)
 
 
-FONTS = {}
+class Text:
+    """Measures and draws strings with a cached glyph atlas."""
+
+    def __init__(self, face):
+        self.face = face
+        self.cache = {}
+
+    def _glyph(self, ch, size):
+        key = (ch, size)
+        img = self.cache.get(key)
+        if img is None:
+            gid = self.face.glyph_index(ord(ch))
+            img = rasterise(self.face, gid, size)
+            self.cache[key] = img
+        return img
+
+    def width(self, text, size):
+        scale = size / self.face.units_per_em
+        total = 0.0
+        for ch in text:
+            total += self.face.advance(self.face.glyph_index(ord(ch))) * scale
+        return total
+
+    def draw(self, page, x, baseline, text, size, colour):
+        pen = float(x)
+        scale = size / self.face.units_per_em
+        for ch in text:
+            gid = self.face.glyph_index(ord(ch))
+            img = self._glyph(ch, size)
+            if img.w and img.h:
+                dx = int(math.floor(pen)) + img.left
+                dy = int(round(baseline)) + img.top
+                for yy in range(img.h):
+                    src = yy * img.w
+                    for xx in range(img.w):
+                        a = img.alpha[src + xx]
+                        if a:
+                            page.blend(dx + xx, dy + yy, colour, a)
+            pen += self.face.advance(gid) * scale
+        return pen - x
 
 
-def font(bold, size):
-    key = (bold, size)
-    if key not in FONTS:
-        FONTS[key] = Font(F_BOLD if bold else F_REG, size)
-    return FONTS[key]
+def fit_size(text_engine, text, size, max_width, minimum=8.5):
+    size = float(size)
+    while size > minimum and text_engine.width(text, size) > max_width:
+        size -= 0.5
+    return size
 
-
-def wrap(text, bold, size, width):
-    f = font(bold, size)
-    words = text.split(" ")
-    lines, cur = [], ""
-    for w in words:
-        trial = (cur + " " + w).strip()
-        if f.text_width(trial) <= width or not cur:
-            cur = trial
-        else:
-            lines.append(cur)
-            cur = w
-    if cur:
-        lines.append(cur)
-    return lines
-
-
-def draw_text(cv, x, y, text, bold, size, color, width=None):
-    """Draw (possibly wrapped) text; returns height used."""
-    if width is None:
-        font(bold, size).draw(cv, x, y, text, color)
-        return size
-    lines = wrap(text, bold, size, width)
-    yy = y
-    for ln in lines:
-        font(bold, size).draw(cv, x, yy, ln, color)
-        yy += int(size * 1.25)
-    return yy - y
-
-
-def trunc(text, bold, size, width):
-    f = font(bold, size)
-    if f.text_width(text) <= width:
-        return text
-    while text and f.text_width(text + "...") > width:
-        text = text[:-1]
-    return text + "..."
-
-# ---------------------------------------------------------------- stories
-# (headline, detail, outlet) -- every story first reported 28 Nov 2026 (UTC)
-SECTIONS = [
-    ("AMERICAS", [
-        ("US fires on ship breaching Iran blockade",
-         "CENTCOM disables Palau-flagged Pacific Archer after warnings", "Reuters"),
-        ("Hackers breach USAF Cloud One platform",
-         "Intruders hit Air Force flagship cloud; Pentagon probes report", "Reuters"),
-        ("Mexico, US combat cartels together",
-         "Joint operations as Trump pressure looms large", "Japan Times"),
-        ("Peru helicopter crash kills eight",
-         "Air Force chopper down in VRAEM during rescue mission", "AP"),
-        ("Trump asks Putin to 'pull back' in Europe",
-         "US president urges an end to military aggression", "Reuters"),
-    ]),
-    ("EUROPE", [
-        ("Russia says it downed 1,246 drones",
-         "Record overnight claim; nine killed in Ukraine strikes", "Reuters"),
-        ("Germany passes record EUR 556bn budget",
-         "Bundestag votes 317-260; EUR 210bn in new borrowing", "Reuters"),
-        ("EU defers EUR 45bn Ukraine aid to year-end",
-         "Three states hold out as leaders fail to agree", "Reuters"),
-        ("France marches draw 44,500, turnout down",
-         "Protests over violence against women, living costs", "Reuters"),
-        ("Spain votes Sunday in snap election",
-         "Polls put conservatives ahead of Sanchez", "Reuters"),
-    ]),
-    ("MIDDLE EAST", [
-        ("Saudi defences down Houthi missile",
-         "Cruise missile aimed at Riyadh intercepted", "Reuters"),
-        ("Israeli strike kills two MSF staff in Gaza",
-         "Charity's Gaza death toll reaches 17", "MSF"),
-        ("Son of Hamas chief survives Israeli strike",
-         "Militant group confirms he escaped the attack", "Japan Times"),
-        ("Eight nations urge PA elections by 2027",
-         "Call follows Abbas postponing November vote", "Reuters"),
-        ("Erdogan ratifies Saudi-Pakistan pact",
-         "Turkiye joins Mecca defence agreement", "AP"),
-    ]),
-    ("ASIA-PACIFIC", [
-        ("Taiwan votes as China sends warplanes",
-         "33 jets, eight warships circle island on polling day", "The Hindu"),
-        ("Blast beside Afghan school kills seven",
-         "Depot explosion injures about 100 in Kunar", "AP"),
-        ("Myanmar airstrike on wedding kills 20",
-         "Witnesses say children among the dead", "AP"),
-        ("Conservatives win Victoria in landslide",
-         "Labor's 12-year rule ends; Wilson to be premier", "Reuters"),
-        ("Seoul watches signs of Kim visit to China",
-         "South Korea monitors possible trip by North's leader", "Japan Times"),
-    ]),
-    ("AFRICA", [
-        ("Kenya cult leader guilty of 123 deaths",
-         "Mackenzie convicted over Shakahola starvation", "Reuters"),
-        ("Egypt tanker disaster toll rises to 32",
-         "Al-Warraq highway inferno injured 21 more", "Egypt Independent"),
-        ("Somalia strikes kill two al-Shabaab chiefs",
-         "Airstrikes hit commanders in Hiran region", "Horseed Media"),
-        ("Kenya demands Saudi lift Ebola travel ban",
-         "Nairobi warns curbs hit trade and jobs", "Yeni Safak"),
-        ("Nigeria boat capsizes, 24 mourners dead",
-         "Bodies recovered in Bayelsa as search goes on", "NEMA"),
-    ]),
-    ("BUSINESS", [
-        ("Stocks rally to best week in a year",
-         "S&P 500 up 1.6%, Nasdaq gains 2.3%", "Reuters"),
-        ("Gold jumps 3.75% to $3,668; oil falls",
-         "Brent at $90.84 as VIX slides 11%", "Horizon"),
-        ("Norse Atlantic files for bankruptcy",
-         "Fuel costs ground transatlantic budget carrier", "Reuters"),
-        ("Fashion brands shift orders to India",
-         "Zara, H&M move $254m amid Bangladesh unrest", "Dawn"),
-        ("India inflation may quicken, report says",
-         "Weather and supply risks; rupee, oil may cushion", "Reuters"),
-    ]),
-    ("TECH & SCIENCE", [
-        ("OpenAI countersues Apple over devices",
-         "Accuses iPhone maker of stealing secrets, pressuring suppliers", "Business Times"),
-        ("N. Korea launderers shift Binance haul",
-         "Obscure crypto services move stolen funds", "Japan Times"),
-        ("J-35A stealth jet stars at Zhuhai show",
-         "China displays new fighter and MA700 turboprop", "SCMP"),
-        ("Putin unveils nuclear-powered submarine",
-         "New boat carries hypersonic weapons", "Al Jazeera"),
-        ("AI completes unfinished Gogol novel",
-         "Model fills the gap; purists object", "Dawn"),
-    ]),
-    ("SPORT", [
-        ("Wales rout Japan 40-10 at Twickenham",
-         "Adams scores twice in Nations Championship", "Reuters"),
-        ("Forest beat Chelsea 3-2 at City Ground",
-         "Gibbs-White scores twice in Premier League", "BBC"),
-        ("Italy reach Davis Cup final",
-         "Musetti wins singles and doubles", "AP"),
-        ("India crumble to 116 for 6 in Christchurch",
-         "Jamieson, Duffy run riot in second Test", "The Hindu"),
-        ("Columbus Crew eliminate Inter Miami 1-0",
-         "Rodriguez late winner sweeps MLS series 2-0", "AP"),
-    ]),
-]
+# ---------------------------------------------------------------------------
+# Content -- the day's news, transcribed from the wires of 28 November 2026
+# ---------------------------------------------------------------------------
 
 TIMELINE = [
     ("02:05", "OpenAI countersues Apple"),
@@ -486,225 +475,335 @@ TIMELINE = [
     ("17:00", "France marches draw 44,500"),
 ]
 
-LEAD = [
-    ("Taiwan votes as China sends warplanes",
-     "KMT holds Taipei; voters also decide on nuclear restart.", "The Hindu"),
-    ("Blast beside Afghan school kills seven",
-     "Depot explosion injures about 100 in Kunar province.", "AP"),
-    ("US fires on ship breaching Iran blockade",
-     "CENTCOM disables the Pacific Archer in the Gulf of Oman.", "Reuters"),
-    ("OpenAI countersues Apple",
-     "Trade-secrets fight now runs both ways over AI devices.", "Business Times"),
+BRIEF = [
+    ("Taiwan votes as China sends warplanes", "The Hindu",
+     "KMT holds Taipei; voters also decide on nuclear restart."),
+    ("Blast beside Afghan school kills seven", "AP",
+     "Depot explosion injures about 100 in Kunar province."),
+    ("US fires on ship breaching Iran blockade", "Reuters",
+     "CENTCOM disables the Pacific Archer in the Gulf of Oman."),
+    ("OpenAI countersues Apple", "Business Times",
+     "Trade-secrets fight now runs both ways over AI devices."),
 ]
 
-# (number, lon, lat, label, offshore badge (dx, dy) or None)
-MARKERS = [
-    (1, 70.5, 34.8, "Kunar blast", None),
-    (2, 121.5, 25.0, "Taiwan votes", None),
-    (3, 30.5, 50.4, "Kyiv drones", None),
-    (4, 46.7, 24.6, "Riyadh missile", None),
-    (5, 57.0, 24.0, "Gulf of Oman", (25, 33)),
-    (6, 145.0, -37.8, "Victoria vote", None),
-    (7, 2.3, 48.9, "France marches", None),
-    (8, -77.0, -12.0, "Peru crash", None),
+REGIONS = [
+    ("AMERICAS", [
+        ("US fires on ship breaching Iran blockade", "Reuters",
+         "CENTCOM disables Palau-flagged Pacific Archer after warnings"),
+        ("Hackers breach USAF Cloud One platform", "Reuters",
+         "Intruders hit Air Force flagship cloud; Pentagon probes report"),
+        ("Mexico, US combat cartels together", "Japan Times",
+         "Joint operations as Trump pressure looms large"),
+        ("Peru helicopter crash kills eight", "AP",
+         "Air Force chopper down in VRAEM during rescue mission"),
+        ("Trump asks Putin to 'pull back' in Europe", "Reuters",
+         "US president urges an end to military aggression"),
+    ]),
+    ("EUROPE", [
+        ("Russia says it downed 1,246 drones", "Reuters",
+         "Record overnight claim; nine killed in Ukraine strikes"),
+        ("Germany passes record EUR 556bn budget", "Reuters",
+         "Bundestag votes 317-269; EUR 210bn in new borrowing"),
+        ("EU defers EUR 45bn Ukraine aid to year-end", "Reuters",
+         "Three states hold out as leaders fail to agree"),
+        ("France marches draw 44,500, turnout down", "Reuters",
+         "Protests over violence against women, living costs"),
+        ("Spain votes Sunday in snap election", "Reuters",
+         "Polls put conservatives ahead of Sanchez"),
+    ]),
+    ("MIDDLE EAST", [
+        ("Saudi defences down Houthi missile", "Reuters",
+         "Cruise missile aimed at Riyadh intercepted"),
+        ("Israeli strike kills two MSF staff in Gaza", "MSF",
+         "Charity's Gaza death toll reaches 17"),
+        ("Son of Hamas chief survives Israeli strike", "Japan Times",
+         "Militant group confirms he escaped the attack"),
+        ("Eight nations urge PA elections by 2027", "Reuters",
+         "Call follows Abbas postponing November vote"),
+        ("Erdogan ratifies Saudi-Pakistan pact", "AP",
+         "Turkiye joins Mecca defence agreement"),
+    ]),
+    ("ASIA-PACIFIC", [
+        ("Taiwan votes as China sends warplanes", "The Hindu",
+         "33 jets, eight warships circle island on polling day"),
+        ("Blast beside Afghan school kills seven", "AP",
+         "Depot explosion injures about 100 in Kunar"),
+        ("Myanmar airstrike on wedding kills 20", "AP",
+         "Witnesses say children among the dead"),
+        ("Conservatives win Victoria in landslide", "Reuters",
+         "Labor's 12-year rule ends; Wilson to be premier"),
+        ("Seoul watches signs of Kim visit to China", "Japan Times",
+         "South Korea monitors possible trip by North's leader"),
+    ]),
+    ("AFRICA", [
+        ("Kenya cult leader guilty of 123 deaths", "Reuters",
+         "Mackenzie convicted over Shakahola starvation"),
+        ("Egypt tanker disaster toll rises to 32", "Egypt Independent",
+         "Al Warraq highway inferno injured 21 more"),
+        ("Somalia strikes kill two al-Shabaab chiefs", "Horseed Media",
+         "Airstrikes hit commanders in Hiran region"),
+        ("Kenya demands Saudi lift Ebola travel ban", "Yeni Safak",
+         "Nairobi warns curbs hit trade and jobs"),
+        ("Nigeria boat capsizes, 24 mourners dead", "NEMA",
+         "Bodies recovered in Bayelsa as search goes on"),
+    ]),
+    ("BUSINESS", [
+        ("Stocks rally to best week in a year", "Reuters",
+         "S&P 500 up 1.6%; Nasdaq gains 2.3%"),
+        ("Gold jumps 3.75% to $3,668; oil falls", "Horizon",
+         "Brent at $90.04 as VIX slides 11%"),
+        ("Norse Atlantic files for bankruptcy", "Reuters",
+         "Fuel costs ground transatlantic budget carrier"),
+        ("Fashion brands shift orders to India", "Dawn",
+         "Zara, H&M move $254m amid Bangladesh unrest"),
+        ("India inflation may quicken, report says", "Reuters",
+         "Weather and supply risks; rupee, oil may cushion"),
+    ]),
+    ("TECH & SCIENCE", [
+        ("OpenAI countersues Apple over devices", "Business Times",
+         "Accuses iPhone maker of stealing secrets, pressuring suppliers"),
+        ("N. Korea launderers shift Binance haul", "Japan Times",
+         "Obscure crypto services move stolen funds"),
+        ("J-35A stealth jet stars at Zhuhai show", "SCMP",
+         "China displays new fighter and MA700 turboprop"),
+        ("Putin unveils nuclear-powered submarine", "Al Jazeera",
+         "New boat carries hypersonic weapons"),
+        ("AI completes unfinished Gogol novel", "Dawn",
+         "Model fills the gaps; purists object"),
+    ]),
+    ("SPORT", [
+        ("Wales rout Japan 40-10 at Twickenham", "Reuters",
+         "Adams scores twice in Nations Championship"),
+        ("Forest beat Chelsea 3-2 at City Ground", "BBC",
+         "Gibbs-White scores twice in Premier League"),
+        ("Italy reach Davis Cup final", "AP",
+         "Musetti wins singles and doubles"),
+        ("India crumble to 116 for 6 in Christchurch", "The Hindu",
+         "Jamieson, Duffy run riot in second Test"),
+        ("Columbus Crew eliminate Inter Miami 1-0", "AP",
+         "Rodriguez late winner sweeps MLS series 2-0"),
+    ]),
 ]
 
-SOURCES = ("AP, BBC, Reuters, The Hindu, Japan Times, Dawn, MSF, SCMP, "
-           "Al Jazeera, Business Times, Horizon")
+# Coarse world landmass, as (row, first col, last col) runs on a 93x36 grid.
+LAND_RUNS = [
+    (0, 35, 40),
+    (1, 18, 22), (1, 34, 42), (1, 57, 57), (1, 66, 70),
+    (2, 4, 10), (2, 14, 30), (2, 33, 43), (2, 56, 58), (2, 62, 64),
+    (2, 70, 73), (2, 78, 81), (2, 86, 90),
+    (3, 3, 13), (3, 15, 42), (3, 46, 46), (3, 52, 60), (3, 62, 75),
+    (3, 77, 92),
+    (4, 2, 14), (4, 16, 41), (4, 50, 92),
+    (5, 3, 13), (5, 15, 39), (5, 49, 92),
+    (6, 8, 12), (6, 14, 36), (6, 48, 92),
+    (7, 15, 37), (7, 47, 90),
+    (8, 14, 36), (8, 47, 88),
+    (9, 14, 35), (9, 46, 86),
+    (10, 14, 34), (10, 46, 84),
+    (11, 13, 33), (11, 46, 82),
+    (12, 13, 32), (12, 44, 64), (12, 66, 81),
+    (13, 13, 30), (13, 43, 80),
+    (14, 12, 18), (14, 42, 63), (14, 65, 69), (14, 71, 78),
+    (15, 12, 15), (15, 42, 62), (15, 65, 68), (15, 71, 74), (15, 77, 77),
+    (16, 42, 57), (16, 65, 67), (16, 71, 76),
+    (17, 42, 56), (17, 65, 66), (17, 70, 78),
+    (18, 42, 56), (18, 70, 80),
+    (19, 24, 30), (19, 43, 55), (19, 69, 82),
+    (20, 25, 32), (20, 43, 54), (20, 70, 86),
+    (21, 25, 33), (21, 44, 53), (21, 83, 87),
+    (22, 26, 34), (22, 44, 53), (22, 76, 84),
+    (23, 26, 35), (23, 44, 52), (23, 75, 85),
+    (24, 27, 35), (24, 45, 52), (24, 74, 86),
+    (25, 27, 34), (25, 45, 51), (25, 55, 55), (25, 74, 86),
+    (26, 28, 33), (26, 45, 51), (26, 55, 55), (26, 74, 85),
+    (27, 28, 32), (27, 46, 50), (27, 75, 84),
+    (28, 28, 31), (28, 46, 49), (28, 76, 83),
+    (29, 28, 30), (29, 77, 82), (29, 91, 91),
+    (30, 28, 30), (30, 79, 82), (30, 90, 91),
+    (31, 28, 29), (31, 90, 90),
+    (32, 28, 28), (32, 89, 90),
+    (33, 28, 28),
+    (34, 27, 28),
+]
 
-# World map: 108x45 land bitmap, '#' = land (proven bitmap from 2026-11-22)
-WORLDMAP = """............................................................................................................
-.................................#.........##...............................................................
-............................######..############..........##......................##........................
-..........................########..############..........##...........##.........###...........##..........
-....................##############..###########.......................##...........#####........###.........
-.......####......#################..#########...............###..#####....#########################.........
-.....#######..#####################..########...##.......#######..######################################....
-.....#######.#####################....######....###.....################################################....
-......######.##############...#######....##..............##########.####################################....
-..........##.##############....#######...............##..##############################################.....
-.##..........##############....########............#.#.#..##############################################....
-..##..........##############....#######............####.###########################################.........
-................#############...#####................############################################...........
-................#############..######................######.#####..###.#########################..##........
-.................################...................###..#..#######.###.#####################.###...........
-.................###############...................###....#..#.#####.##########################..##.........
-..................##############...................#######......###########################..##.............
-...................############....................###############.#########################................
-...................######...###..................################.###.##################....................
-....................#....####.....#..............################.######.###############.#..................
-......................####...###.................###############..######............############............
-.......................#####....###..............#################.####.....#####..####...#.................
-.........................####....................###################.........###...####..##.................
-............................###.####.............##################...........#.....##.....#................
-..............................########...........################...........#.....##.....#..................
-...............................########.................###########................#.#..##..................
-..............................##########................###########.................#..##.#.................
-..............................############..............##########..................##.###.#...###..........
-..............................#############..............##########....................##.#.#...###.........
-..............................##############..............##########....................###..#..##..........
-..............................#############..............##########..#...........................##.........
-...............................############..............##########.##........................##.#.##.......
-................................##########..............##########.##......................#######..........
-................................##########..............#########.##.....................##########.........
-................................#########...............########.........................############.......
-................................########................########........................############........
-................................#######..................######.........................####..######........
-................................######.....................##..................................#####..##....
-................................#####...........................................................###.......#.
-................................####............................................................##......##..
-................................###....................................................................##...
-................................###....................................................................#....
-................................###.#.......................................................................
-................................###.........................................................................
-............................................................................................................"""
+# (number, longitude, latitude, vertical nudge for crowded spots)
+MAP_MARKERS = [
+    (1, 71.0, 35.0, 0),
+    (2, 121.0, 23.5, 0),
+    (3, 30.5, 50.4, 0),
+    (4, 46.7, 24.6, -5),
+    (5, 58.0, 24.5, 7),
+    (6, 145.0, -37.8, 0),
+    (7, 2.3, 48.9, 0),
+    (8, -75.0, -9.0, 0),
+]
 
-# ---------------------------------------------------------------- drawing
-def draw_masthead(cv):
-    cv.rect(0, 0, W, 80, NAVY)
-    cv.rect(0, 80, W, 84, GOLD)
-    font(True, 36).draw(cv, 24, 8, "THE WORLD TODAY", WHITE)
-    font(True, 17).draw(cv, 24, 50, "Saturday 28 November 2026", GOLD)
-    right = "40 SOURCED STORIES  |  ONE DAY'S WORLD NEWS"
-    rw = font(True, 13).text_width(right)
-    font(True, 13).draw(cv, W - 24 - rw, 20, right, WHITE)
-    sub = "Americas  -  Europe  -  Middle East  -  Asia-Pacific  -  Africa"
-    sw = font(False, 12).text_width(sub)
-    font(False, 12).draw(cv, W - 24 - sw, 48, sub, LIGHT)
+MAP_LEGEND = [
+    "1 Kunar blast - 2 Taiwan votes - 3 Kyiv drones - 4 Riyadh missile",
+    "5 Gulf of Oman - 6 Victoria vote - 7 France marches - 8 Peru crash",
+]
 
+SOURCES_LINE = ("40 STORIES | Sources: AP, BBC, Reuters, The Hindu, "
+                "Japan Times, Dawn, MSF, SCMP, Al Jazeera, Business "
+                "Times, Horizon")
 
-def draw_timeline(cv):
-    y0 = 90
-    font(True, 12).draw(cv, 24, y0, "UTC TIMELINE", NAVY)
-    font(False, 11).draw(cv, 24, y0 + 18, "All times UTC", GREY)
-    cv.vline(200, y0 + 2, y0 + 44, RULE)
-    col_w = 262
-    for i, (t, label) in enumerate(TIMELINE):
-        col = i % 3
-        row = i // 3
-        x = 216 + col * col_w
-        y = y0 + row * 24
-        font(True, 12).draw(cv, x, y, t, RED)
-        tw = font(True, 12).text_width(t)
-        font(False, 11).draw(cv, x + tw + 6, y + 1,
-                             trunc(label, False, 11, col_w - tw - 10), INK)
+# ---------------------------------------------------------------------------
+# Palette
+# ---------------------------------------------------------------------------
 
+NAVY = (10, 34, 64)
+NAVY_BAR = (13, 42, 78)
+RED = (178, 24, 32)
+GOLD = (232, 164, 32)
+INK = (22, 22, 22)
+SUBINK = (74, 74, 74)
+PAPER = (255, 255, 255)
+FAINT = (168, 196, 232)
+RULE = (198, 207, 219)
+OCEAN = (203, 224, 242)
+LAND = (96, 146, 96)
 
-def map_xy(lon, lat, mx, my):
-    """Bitmap cell -> pixel: col=floor((lon+180)*0.3), row=floor((90-lat)*0.3)."""
-    import math
-    col = math.floor((lon + 180.0) * 0.3)
-    row = math.floor((90.0 - lat) * 0.3)
-    return mx + col * 3, my + row * 3
+# ---------------------------------------------------------------------------
+# Page assembly
+# ---------------------------------------------------------------------------
 
 
-def draw_map(cv):
-    x0, y0, w, h = 24, 144, 376, 190
-    cv.rect(x0, y0, x0 + w, y0 + h, SECTION_BG)
-    cv.rect(x0, y0, x0 + w, y0 + 24, HEAD_BG)
-    font(True, 13).draw(cv, x0 + 10, y0 + 5, "WORLD MAP", WHITE)
-    font(False, 10).draw(cv, x0 + 138, y0 + 7, "where the day happened", FAINT)
-    mx, my = 50, 172
-    # sea background panel
-    cv.rect(mx - 4, my - 4, mx + 324 + 4, my + 135 + 4, SEA)
-    rows = WORLDMAP.split("\n")
-    for r, line in enumerate(rows):
-        for c, ch in enumerate(line):
-            px, py = mx + c * 3, my + r * 3
-            if ch == "#":
-                cv.rect(px, py, px + 2, py + 2, LAND)
-            else:
-                cv.set(px + 1, py + 1, SEA_DOT)
-    for num, lon, lat, label, off in MARKERS:
-        px, py = map_xy(lon, lat, mx, my)
-        if off is None:
-            bx, by = px, py
-        else:
-            bx, by = px + off[0], py + off[1]
-            cv.polyline([(px, py), (bx, by)], RED)
-            cv.disc(px, py, 3, RED)
-        cv.disc(bx, by, 7, RED)
-        cv.ring(bx, by, 7, WHITE)
-        s = str(num)
-        tw = font(True, 10).text_width(s)
-        font(True, 10).draw(cv, bx - tw / 2, by - 5, s, WHITE)
-    # legend under the map
-    font(False, 9).draw(cv, 28, y0 + h - 21,
-                        "1 Kunar blast  -  2 Taiwan votes  -  3 Kyiv drones  -  4 Riyadh missile", GREY)
-    font(False, 9).draw(cv, 28, y0 + h - 10,
-                        "5 Gulf of Oman  -  6 Victoria vote  -  7 France marches  -  8 Peru crash", GREY)
+def build_page(bold, regular):
+    page = Page(1024, 1024, PAPER)
+    tb = Text(bold)
+    tr = Text(regular)
+
+    # --- masthead -----------------------------------------------------------
+    page.fill_rect(0, 0, 1024, 88, NAVY)
+    tb.draw(page, 16, 52, "THE WORLD TODAY", 41, PAPER)
+    tb.draw(page, 18, 79, "Saturday 28 November 2026", 19, GOLD)
+    top_right = "40 SOURCED STORIES | ONE DAY'S WORLD NEWS"
+    w = tb.width(top_right, 15)
+    tb.draw(page, 1008 - w, 36, top_right, 15, PAPER)
+    sub_right = ("Americas - Europe - Middle East - Asia-Pacific - "
+                 "Africa - Business - Tech & Science - Sport")
+    size = fit_size(tr, sub_right, 12, 560)
+    w = tr.width(sub_right, size)
+    tr.draw(page, 1008 - w, 64, sub_right, size, FAINT)
+    page.fill_rect(0, 88, 1024, 3, GOLD)
+
+    # --- UTC timeline ---------------------------------------------------------
+    tb.draw(page, 16, 114, "UTC TIMELINE", 15, NAVY)
+    tr.draw(page, 16, 130, "All times UTC", 11, SUBINK)
+    col_x = (168, 452, 736)
+    for i, (clock, headline) in enumerate(TIMELINE):
+        cx = col_x[i % 3]
+        cy = 114 if i < 3 else 132
+        tb.draw(page, cx, cy, clock, 13.5, RED)
+        size = fit_size(tb, headline, 13, 268 - 52)
+        tb.draw(page, cx + 52, cy, headline, size, INK)
+
+    # --- world map panel -------------------------------------------------------
+    map_x, map_y, map_w = 16, 140, 380
+    page.fill_rect(map_x, map_y, map_w, 200, PAPER)
+    page.fill_rect(map_x, map_y, map_w, 22, NAVY_BAR)
+    tb.draw(page, map_x + 8, map_y + 16, "WORLD MAP", 12.5, PAPER)
+    note = "where the day happened"
+    w = tr.width(note, 10)
+    tr.draw(page, map_x + map_w - 8 - w, map_y + 15, note, 10, FAINT)
+    grid_x, grid_y = map_x + 4, map_y + 26
+    page.fill_rect(grid_x, grid_y, 372, 144, OCEAN)
+    for (row, c0, c1) in LAND_RUNS:
+        page.fill_rect(grid_x + c0 * 4, grid_y + row * 4,
+                       (c1 - c0 + 1) * 4, 4, LAND)
+    for (num, lon, lat, nudge) in MAP_MARKERS:
+        cx = grid_x + (lon + 180.0) / 360.0 * 372
+        cy = grid_y + (90.0 - lat) / 150.0 * 144 + nudge
+        page.disc(cx, cy, 7, RED)
+        label = str(num)
+        w = tb.width(label, 10)
+        tb.draw(page, cx - w / 2, cy + 3.5, label, 10, PAPER)
+    for i, line in enumerate(MAP_LEGEND):
+        tr.draw(page, map_x + 6, map_y + 184 + i * 13, line, 9.5, SUBINK)
+    page.fill_rect(map_x, map_y + 199, map_w, 1, RULE)
+
+    # --- the day in brief -------------------------------------------------------
+    br_x, br_y, br_w = 404, 140, 604
+    page.fill_rect(br_x, br_y, br_w, 22, RED)
+    tb.draw(page, br_x + 8, br_y + 16, "THE DAY IN BRIEF", 12.5, PAPER)
+    for i, (headline, outlet, sub) in enumerate(BRIEF):
+        hy = br_y + 42 + i * 44
+        sy = hy + 16
+        ow = tb.width(outlet, 11)
+        size = fit_size(tb, headline, 15.5, br_w - 20 - ow - 12)
+        tb.draw(page, br_x + 10, hy, headline, size, INK)
+        tb.draw(page, br_x + br_w - 10 - ow, hy, outlet, 11, RED)
+        tr.draw(page, br_x + 10, sy, sub, 12, SUBINK)
+
+    # --- region panels ------------------------------------------------------------
+    col_xs = (16, 520)
+    row_y = (346, 502, 658, 814)
+    for idx, (name, stories) in enumerate(REGIONS):
+        px = col_xs[idx % 2]
+        py = row_y[idx // 2]
+        page.fill_rect(px, py, 488, 20, NAVY_BAR)
+        tb.draw(page, px + 8, py + 15, name, 13, PAPER)
+        tag = "5 stories"
+        w = tr.width(tag, 10)
+        tr.draw(page, px + 488 - 8 - w, py + 14, tag, 10, FAINT)
+        for j, (headline, outlet, sub) in enumerate(stories):
+            hy = py + 37 + j * 24.5
+            ow = tb.width(outlet, 9.5)
+            size = fit_size(tb, headline, 12, 488 - 14 - ow - 10)
+            tb.draw(page, px + 7, hy, headline, size, INK)
+            tb.draw(page, px + 488 - 7 - ow, hy, outlet, 9.5, RED)
+            tr.draw(page, px + 7, hy + 12.5, sub, 10.5, SUBINK)
+        page.fill_rect(px, py + 154, 488, 1, RULE)
+
+    # --- footer ----------------------------------------------------------------------
+    page.fill_rect(0, 968, 1024, 2, GOLD)
+    page.fill_rect(0, 970, 1024, 54, NAVY)
+    tb.draw(page, 16, 990, SOURCES_LINE, 13, PAPER)
+    tr.draw(page, 16, 1006,
+            "Every story first reported Saturday 28 November 2026 (UTC) "
+            "| Drawn in code | The World Today", 11, FAINT)
+    tb.draw(page, 16, 1021,
+            "DATE CHECK: 28 November 2026 was a Saturday - masthead, "
+            "timeline and all 40 stories match this date.", 10.5, GOLD)
+    return page
+
+# ---------------------------------------------------------------------------
+# PNG writer
+# ---------------------------------------------------------------------------
 
 
-def draw_brief(cv):
-    x, y, w, h = 408, 144, 592, 190
-    cv.rect(x, y, x + w, y + h, SECTION_BG)
-    cv.rect(x, y, x + w, y + 24, RED)
-    font(True, 13).draw(cv, x + 10, y + 5, "THE DAY IN BRIEF", WHITE)
-    yy = y + 32
-    for head, detail, outlet in LEAD:
-        font(True, 13).draw(cv, x + 10, yy,
-                            trunc(head, True, 13, w - 52), INK)
-        ow = font(True, 9).text_width(outlet)
-        font(True, 9).draw(cv, x + w - 10 - ow, yy + 2, outlet, RED)
-        font(False, 11).draw(cv, x + 10, yy + 17,
-                             trunc(detail, False, 11, w - 20), DIMGREY)
-        yy += 40
-        if yy < y + h - 4:
-            cv.hline(x + 10, x + w - 10, yy - 6, RULE)
+def _chunk(tag, payload):
+    raw = tag + payload
+    return (struct.pack(">I", len(payload)) + raw
+            + struct.pack(">I", zlib.crc32(raw) & 0xFFFFFFFF))
 
 
-def draw_sections(cv):
-    box_w, box_h = 500, 144
-    gx, gy = 8, 366
-    for idx, (name, stories) in enumerate(SECTIONS):
-        col, row = idx % 2, idx // 2
-        x = gx + col * (box_w + 8)
-        y = gy + row * (box_h + 4)
-        cv.rect(x, y, x + box_w, y + box_h, SECTION_BG)
-        cv.rect(x, y, x + box_w, y + 24, HEAD_BG)
-        font(True, 13).draw(cv, x + 10, y + 5, name, WHITE)
-        cnt = "%d stories" % len(stories)
-        cw = font(False, 10).text_width(cnt)
-        font(False, 10).draw(cv, x + box_w - 10 - cw, y + 7, cnt, FAINT)
-        yy = y + 27
-        for head, detail, outlet in stories:
-            font(True, 11).draw(cv, x + 10, yy,
-                                trunc(head, True, 11, box_w - 52), INK)
-            ow = font(True, 9).text_width(outlet)
-            font(True, 9).draw(cv, x + box_w - 10 - ow, yy + 1, outlet, RED)
-            font(False, 10).draw(cv, x + 10, yy + 13,
-                                 trunc(detail, False, 10, box_w - 20), DIMGREY)
-            yy += 23
-        cv.hline(x, x + box_w, y + box_h - 1, RULE)
-
-
-def draw_footer(cv):
-    y0 = 960
-    cv.rect(0, y0, W, H, NAVY)
-    cv.rect(0, y0, W, y0 + 3, GOLD)
-    total = sum(len(s) for _, s in SECTIONS)
-    line1 = trunc("%d STORIES  |  Sources: %s" % (total, SOURCES),
-                  True, 12, W - 48)
-    font(True, 12).draw(cv, 24, y0 + 10, line1, WHITE)
-    line2 = "Every story first reported Saturday 28 November 2026 (UTC)  |  Drawn in code  |  The World Today"
-    font(False, 11).draw(cv, 24, y0 + 28, line2, FAINT)
-    line3 = "DATE CHECK: 28 November 2026 was a Saturday - masthead, timeline and all 40 stories match this date."
-    font(False, 11).draw(cv, 24, y0 + 44, line3, GOLD)
+def write_png(page, path):
+    raw = bytearray()
+    stride = page.width * 3
+    for y in range(page.height):
+        raw.append(0)
+        off = y * stride
+        raw.extend(page.px[off:off + stride])
+    ihdr = struct.pack(">IIBBBBB", page.width, page.height, 8, 2, 0, 0, 0)
+    blob = (b"\x89PNG\r\n\x1a\n"
+            + _chunk(b"IHDR", ihdr)
+            + _chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+            + _chunk(b"IEND", b""))
+    with open(path, "wb") as fh:
+        fh.write(blob)
+    return len(blob)
 
 
 def main():
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR")
-    if not out_dir:
-        out_dir = "/output" if os.path.isdir("/output") else "./output"
-    os.makedirs(out_dir, exist_ok=True)
-    cv = Canvas()
-    draw_masthead(cv)
-    draw_timeline(cv)
-    draw_map(cv)
-    draw_brief(cv)
-    draw_sections(cv)
-    draw_footer(cv)
-    write_png(os.path.join(out_dir, "entry.png"), bytes(cv.px))
+    font_dir = "/usr/share/fonts/truetype/dejavu"
+    bold = Typeface(os.path.join(font_dir, "DejaVuSans-Bold.ttf"))
+    regular = Typeface(os.path.join(font_dir, "DejaVuSans.ttf"))
+    page = build_page(bold, regular)
+    here = os.path.dirname(os.path.abspath(__file__))
+    out = os.path.join(here, "output", "entry.png")
+    size = write_png(page, out)
+    print("wrote %s (%d bytes)" % (out, size))
 
 
 if __name__ == "__main__":

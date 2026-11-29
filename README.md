@@ -16,8 +16,10 @@ Business Times, Horizon). The footer includes a date check confirming
 
 ## Build
 
-`main.py` is Python standard library only. It rasterises DejaVu glyphs with its
-own small TrueType parser and writes the PNG by hand (zlib + struct), so the
+`main.py` uses only the Python standard library. It contains a small TrueType
+engine of its own that parses DejaVu Sans and DejaVu Sans Bold, flattens the
+glyph outlines and rasterises them with a supersampled non-zero-winding fill;
+the finished page is then encoded as a PNG by hand (struct + zlib). The
 output is deterministic: two runs produce byte-identical files.
 
 ```sh
