@@ -20,8 +20,10 @@ Business Times, Horizon). The footer includes a date check confirming
 engine of its own that parses DejaVu Sans and DejaVu Sans Bold, flattens the
 glyph outlines and rasterises them with a supersampled non-zero-winding fill;
 the finished page is then encoded as a PNG by hand (struct + zlib). The
-output is deterministic: two runs produce byte-identical files.
+fonts are bundled in `fonts/` so the program does not depend on system
+fonts. The output is deterministic: two runs produce byte-identical files.
 
 ```sh
 python3 main.py        # writes output/entry.png (1024x1024, < 1 MiB)
+                       # or $MAKEFUN_OUTPUT_DIR/entry.png when that is set
 ```
